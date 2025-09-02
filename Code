@@ -1,4 +1,872 @@
-{
+# This cell creates a ready-to-run multiplayer web app for the "Peanuts" poker variant.
+# It includes a Node.js server with Socket.IO and a lightweight front-end.
+# Files are written to /mnt/data/peanuts and zipped for easy download.
+
+import os, json, textwrap, zipfile, pathlib, itertools, random
+
+base = "/mnt/data/peanuts"
+os.makedirs(base, exist_ok=True)
+os.makedirs(f"{base}/public", exist_ok=True)
+
+# ---------------- server.js ----------------
+server_js = r"""// server.js
+// Peanuts (PLO+Hold'em) multiplayer room-based game
+// Run with: npm install && node server.js
+// Visit: http://localhost:3000
+
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+const MAX_PLAYERS = 6;
+
+// --- Utilities for cards ---
+const SUITS = ['c','d','h','s']; // clubs, diamonds, hearts, spades
+const RANKS = ['2','3','4','5','6','7','8','9','T','J','Q','K','A'];
+
+function newDeck() {
+  const deck = [];
+  for (const r of RANKS) {
+    for (const s of SUITS) {
+      deck.push(r + s);
+    }
+  }
+  // Fisher-Yates shuffle
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+// --- Hand evaluation ---
+// We implement 5-card evaluator and then compose for Hold'em (7 cards) and PLO (choose 2 of 4 + 3 of 5).
+
+const RANK_ORDER = {'2':2,'3':3,'4':4,'5':5,'6':6,'7':7,'8':8,'9':9,'T':10,'J':11,'Q':12,'K':13,'A':14};
+
+function cardValue(card){ return RANK_ORDER[card[0]]; }
+function cardSuit(card){ return card[1]; }
+
+// Return sorted values high->low (with wheel straight handled separately where needed)
+function sortValsDesc(vals){ return vals.slice().sort((a,b)=>b-a); }
+
+// Helper: count frequencies of ranks
+function rankCounts(cards){
+  const counts = {};
+  for (const c of cards){
+    const v = cardValue(c);
+    counts[v] = (counts[v]||0)+1;
+  }
+  // return arrays sorted by: count desc, rank desc
+  const entries = Object.entries(counts).map(([v,c])=>({v:parseInt(v), c}));
+  entries.sort((a,b)=> (b.c - a.c) || (b.v - a.v));
+  return entries;
+}
+
+function isFlush(cards){
+  const suit = cardSuit(cards[0]);
+  for (let i=1;i<cards.length;i++){
+    if (cardSuit(cards[i]) !== suit) return false;
+  }
+  return true;
+}
+
+function isStraight(cards){
+  const valsUnique = [...new Set(cards.map(cardValue))].sort((a,b)=>a-b);
+  if (valsUnique.length < 5) return {ok:false};
+  // handle normal straight
+  for (let i=0;i<=valsUnique.length-5;i++){
+    const run = valsUnique.slice(i,i+5);
+    let consecutive = true;
+    for (let j=1;j<5;j++){
+      if (run[j] !== run[j-1]+1){ consecutive=false; break; }
+    }
+    if (consecutive) return {ok:true, high: run[4]};
+  }
+  // wheel straight A-2-3-4-5 (A counted as 1)
+  if (valsUnique.includes(14) && valsUnique.includes(5) && valsUnique.includes(4) && valsUnique.includes(3) && valsUnique.includes(2)){
+    return {ok:true, high:5, wheel:true};
+  }
+  return {ok:false};
+}
+
+// Evaluate a 5-card hand, return a tuple-like array: [rankCategory, tiebreaker array...]
+// Higher tuple lexicographically => better hand
+// Categories (high to low):
+// 8: Straight Flush, 7: Four of a Kind, 6: Full House, 5: Flush, 4: Straight, 3: Trips, 2: Two Pair, 1: One Pair, 0: High Card
+function eval5(cards){
+  // Sort for consistency
+  const sortByRankDesc = (a,b)=> cardValue(b) - cardValue(a);
+  const c = cards.slice().sort(sortByRankDesc);
+  const flush = isFlush(c);
+  const straight = isStraight(c);
+  const counts = rankCounts(c); // sorted by count desc then rank desc
+
+  // Straight Flush
+  if (flush && straight.ok){
+    return [8, straight.high];
+  }
+  // Four of a kind
+  if (counts[0].c === 4){
+    const four = counts[0].v;
+    const kicker = counts.find(e=>e.v!==four).v;
+    return [7, four, kicker];
+  }
+  // Full house
+  if (counts[0].c === 3 && counts[1] && counts[1].c === 2){
+    return [6, counts[0].v, counts[1].v];
+  }
+  // Flush
+  if (flush){
+    // tiebreakers: top5 ranks
+    const ranks = sortValsDesc(c.map(cardValue));
+    return [5, ...ranks];
+  }
+  // Straight
+  if (straight.ok){
+    return [4, straight.high];
+  }
+  // Trips
+  if (counts[0].c === 3){
+    const trips = counts[0].v;
+    const kickers = counts.filter(e=>e.v!==trips).map(e=>e.v).sort((a,b)=>b-a);
+    const top2 = [kickers[0]||0, kickers[1]||0];
+    return [3, trips, ...top2];
+  }
+  // Two pair
+  if (counts[0].c === 2 && counts[1] && counts[1].c === 2){
+    const highPair = Math.max(counts[0].v, counts[1].v);
+    const lowPair = Math.min(counts[0].v, counts[1].v);
+    const kicker = counts.find(e=>e.c===1).v;
+    return [2, highPair, lowPair, kicker];
+  }
+  // One pair
+  if (counts[0].c === 2){
+    const pair = counts[0].v;
+    const kickers = counts.filter(e=>e.c===1).map(e=>e.v).sort((a,b)=>b-a);
+    const top3 = [kickers[0]||0, kickers[1]||0, kickers[2]||0];
+    return [1, pair, ...top3];
+  }
+  // High card
+  const ranks = sortValsDesc(c.map(cardValue));
+  return [0, ...ranks];
+}
+
+function compare5(a,b){
+  // compares eval5 tuple arrays
+  for (let i=0;i<Math.max(a.length,b.length);i++){
+    const av = a[i]||0, bv = b[i]||0;
+    if (av !== bv) return av > bv ? 1 : -1;
+  }
+  return 0;
+}
+
+// Choose best 5 out of N cards (N>=5)
+function bestOfNCards(cards){
+  // brute force all 5-card combinations
+  let best = null, bestEval = null;
+  const n = cards.length;
+  for (let a=0;a<n-4;a++){
+    for (let b=a+1;b<n-3;b++){
+      for (let c=a+2;c<n-2;c++){
+        for (let d=a+3;d<n-1;d++){
+          for (let e=a+4;e<n;e++){
+            const hand = [cards[a],cards[b],cards[c],cards[d],cards[e]];
+            const ev = eval5(hand);
+            if (!bestEval || compare5(ev, bestEval) > 0){
+              bestEval = ev;
+              best = hand;
+            }
+          }
+        }
+      }
+    }
+  }
+  return {hand: best, score: bestEval};
+}
+
+// Hold'em: 2 hole + 5 board => evaluate best of 7
+function evalHoldem(hole, board){
+  const all = hole.concat(board);
+  return bestOfNCards(all).score;
+}
+
+// PLO: exactly 2 from 4 hole + exactly 3 from 5 board
+function evalPLO(hole4, board){
+  const choose2 = (arr)=>{
+    const res=[];
+    for (let i=0;i<arr.length;i++){
+      for (let j=i+1;j<arr.length;j++){
+        res.push([arr[i],arr[j]]);
+      }
+    }
+    return res;
+  };
+  const choose3 = (arr)=>{
+    const res=[];
+    for (let i=0;i<arr.length;i++){
+      for (let j=i+1;j<arr.length;j++){
+        for (let k=j+1;k<arr.length;k++){
+          res.push([arr[i],arr[j],arr[k]]);
+        }
+      }
+    }
+    return res;
+  };
+  let bestEval = null;
+  for (const hh of choose2(hole4)){
+    for (const bb of choose3(board)){
+      const ev = eval5(hh.concat(bb));
+      if (!bestEval || compare5(ev, bestEval) > 0){
+        bestEval = ev;
+      }
+    }
+  }
+  return bestEval;
+}
+
+function cmpScores(a,b){ return compare5(a,b); }
+
+// --- Game state management ---
+
+const rooms = new Map(); // roomCode -> { players: Map(socketId->player), hostId, stage, deck, board, ante, pots, selectionsLocked, handActive }
+function getRoom(code){
+  if (!rooms.has(code)){
+    rooms.set(code, {
+      players: new Map(),
+      hostId: null,
+      stage: 'lobby', // lobby | dealing | selecting | revealed | results
+      deck: [],
+      board: [],
+      ante: 0,
+      handNumber: 0,
+      handActive: false,
+      // session balances by socketId
+      balances: new Map(), // positive = won, negative = lost
+      // per-hand: holes {socketId:{hole:[...6], pickHoldem:[2], pickPLO:[4], locked:bool}}
+      holes: {}
+    });
+  }
+  return rooms.get(code);
+}
+
+function publicRoomState(room){
+  // produce sanitized state for clients
+  const players = [];
+  for (const [sid, p] of room.players.entries()){
+    players.push({
+      id: sid,
+      name: p.name,
+      isHost: room.hostId === sid,
+      balance: room.balances.get(sid) || 0,
+      locked: room.holes[sid]?.locked || false
+    });
+  }
+  const meHolesHidden = true; // clients get own cards separately
+  return {
+    stage: room.stage,
+    players,
+    board: room.stage === 'revealed' || room.stage === 'results' ? room.board : [],
+    ante: room.ante,
+    handNumber: room.handNumber
+  };
+}
+
+io.on('connection', (socket)=>{
+  socket.on('joinRoom', ({roomCode, name}, cb)=>{
+    const code = (roomCode||'').trim().toUpperCase();
+    if (!/^[A-Z0-9]{3,8}$/.test(code)){
+      return cb({ok:false, error:'Room code must be 3–8 letters/numbers.'});
+    }
+    const room = getRoom(code);
+    if (room.players.size >= MAX_PLAYERS){
+      return cb({ok:false, error:'Room is full (max 6).'});
+    }
+    // ensure unique name within room
+    let finalName = (name||'Player').trim() || 'Player';
+    const names = new Set(Array.from(room.players.values()).map(p=>p.name));
+    let suffix = 1;
+    let candidate = finalName;
+    while (names.has(candidate)){
+      suffix += 1;
+      candidate = `${finalName} ${suffix}`;
+    }
+    finalName = candidate;
+
+    room.players.set(socket.id, {name: finalName});
+    if (!room.hostId) room.hostId = socket.id;
+    if (!room.balances.has(socket.id)) room.balances.set(socket.id, 0);
+
+    socket.join(code);
+    socket.data.roomCode = code;
+    socket.data.name = finalName;
+
+    io.to(code).emit('roomUpdate', publicRoomState(room));
+    cb({ok:true, name: finalName, isHost: room.hostId === socket.id});
+  });
+
+  socket.on('setAnte', (ante)=>{
+    const code = socket.data.roomCode;
+    if (!code) return;
+    const room = getRoom(code);
+    if (room.hostId !== socket.id) return;
+    const a = Math.max(0, Math.min(1e9, Number(ante)||0));
+    room.ante = a;
+    io.to(code).emit('roomUpdate', publicRoomState(room));
+  });
+
+  socket.on('startHand', ()=>{
+    const code = socket.data.roomCode;
+    if (!code) return;
+    const room = getRoom(code);
+    if (room.hostId !== socket.id) return;
+    if (room.players.size < 2) return;
+    // Initialize hand
+    room.stage = 'dealing';
+    room.deck = newDeck();
+    room.board = [];
+    room.handNumber += 1;
+    room.handActive = true;
+    room.holes = {};
+    // Post antes
+    const pot = room.ante * room.players.size;
+    // Deal 6 to each
+    for (const [sid, p] of room.players.entries()){
+      room.holes[sid] = {
+        hole: [room.deck.pop(), room.deck.pop(), room.deck.pop(), room.deck.pop(), room.deck.pop(), room.deck.pop()],
+        pickHoldem: [],
+        pickPLO: [],
+        locked: false
+      };
+      // Subtract ante
+      room.balances.set(sid, (room.balances.get(sid)||0) - room.ante);
+    }
+    room.stage = 'selecting';
+    io.to(code).emit('roomUpdate', publicRoomState(room));
+    // Send each player their cards privately
+    for (const [sid, data] of Object.entries(room.holes)){
+      io.to(sid).emit('yourCards', {cards: data.hole});
+    }
+  });
+
+  socket.on('makeSelections', ({holdemTwo, ploFour}, cb)=>{
+    const code = socket.data.roomCode;
+    if (!code) return cb && cb({ok:false, error:'No room'});
+    const room = getRoom(code);
+    const entry = room.holes[socket.id];
+    if (!entry) return cb && cb({ok:false, error:'No cards dealt'});
+    // Validate selections are from hole and correct counts
+    const set = new Set(entry.hole);
+    const uniqueHoldem = Array.from(new Set(holdemTwo||[]));
+    const uniquePlo = Array.from(new Set(ploFour||[]));
+    if (uniqueHoldem.length !== 2 || uniquePlo.length !== 4) return cb && cb({ok:false, error:'Pick 2 for Hold’em and 4 for PLO.'});
+    for (const c of uniqueHoldem){ if (!set.has(c)) return cb && cb({ok:false, error:'Invalid card in Hold’em pick.'}); }
+    for (const c of uniquePlo){ if (!set.has(c)) return cb && cb({ok:false, error:'Invalid card in PLO pick.'}); }
+    entry.pickHoldem = uniqueHoldem;
+    entry.pickPLO = uniquePlo;
+    entry.locked = true;
+    io.to(code).emit('roomUpdate', publicRoomState(room));
+
+    // If all locked, deal board and reveal
+    const allLocked = Array.from(room.players.keys()).every(sid => room.holes[sid] && room.holes[sid].locked);
+    if (allLocked){
+      // deal board: flop(3), turn(1), river(1)
+      room.board = [room.deck.pop(), room.deck.pop(), room.deck.pop(), room.deck.pop(), room.deck.pop()];
+      room.stage = 'revealed';
+      io.to(code).emit('roomUpdate', publicRoomState(room));
+      // Do results after short delay
+      setTimeout(()=>{
+        // Evaluate winners
+        const scoresH = [];
+        const scoresP = [];
+        for (const [sid, p] of room.players.entries()){
+          const hole6 = room.holes[sid].hole;
+          const hold2 = room.holes[sid].pickHoldem;
+          const plo4 = room.holes[sid].pickPLO;
+          const scoreH = evalHoldem(hold2, room.board);
+          const scoreP = evalPLO(plo4, room.board);
+          scoresH.push({sid, score: scoreH});
+          scoresP.push({sid, score: scoreP});
+        }
+        // Determine top
+        scoresH.sort((a,b)=> cmpScores(b.score,a.score));
+        scoresP.sort((a,b)=> cmpScores(b.score,a.score));
+        const bestH = scoresH[0];
+        const bestP = scoresP[0];
+        // Check ties (split pot if tie)
+        const tiesH = scoresH.filter(x=> compare5(x.score, bestH.score)===0).map(x=>x.sid);
+        const tiesP = scoresP.filter(x=> compare5(x.score, bestP.score)===0).map(x=>x.sid);
+
+        // Pot splits: ante*players for Hold'em and same for PLO (split 50/50 from total pot)
+        const totalPot = room.ante * room.players.size;
+        const hePot = totalPot/2;
+        const ploPot = totalPot/2;
+
+        const heShare = hePot / tiesH.length;
+        const ploShare = ploPot / tiesP.length;
+
+        const winners = {
+          holdem: tiesH,
+          plo: tiesP
+        };
+
+        // Adjust balances
+        for (const sid of tiesH){
+          room.balances.set(sid, (room.balances.get(sid)||0) + heShare);
+        }
+        for (const sid of tiesP){
+          room.balances.set(sid, (room.balances.get(sid)||0) + ploShare);
+        }
+
+        // Scoops: players who are sole winner of both
+        let scoops = [];
+        if (tiesH.length===1 && tiesP.length===1 && tiesH[0]===tiesP[0]){
+          scoops = [tiesH[0]];
+        }
+
+        room.stage = 'results';
+        io.to(code).emit('results', {
+          board: room.board,
+          winners,
+          scoops,
+          // expose each player's picks for transparency
+          picks: Object.fromEntries(Object.entries(room.holes).map(([sid, data])=>[sid, {name: room.players.get(sid)?.name, holdem: data.pickHoldem, plo: data.pickPLO, hole: data.hole}])),
+        });
+        io.to(code).emit('roomUpdate', publicRoomState(room));
+      }, 800);
+    }
+
+    cb && cb({ok:true});
+  });
+
+  socket.on('nextHand', ()=>{
+    const code = socket.data.roomCode;
+    if (!code) return;
+    const room = getRoom(code);
+    if (room.hostId !== socket.id) return;
+    room.stage = 'lobby';
+    room.board = [];
+    room.deck = [];
+    room.holes = {};
+    room.handActive = false;
+    io.to(code).emit('roomUpdate', publicRoomState(room));
+  });
+
+  socket.on('disconnect', ()=>{
+    const code = socket.data.roomCode;
+    if (!code) return;
+    const room = getRoom(code);
+    if (!room.players.has(socket.id)) return;
+    room.players.delete(socket.id);
+    room.balances.delete(socket.id);
+    if (room.hostId === socket.id){
+      // pass host to next player if any
+      const next = room.players.keys().next();
+      room.hostId = next.done ? null : next.value;
+    }
+    // clean up if empty
+    if (room.players.size === 0){
+      rooms.delete(code);
+    } else {
+      io.to(code).emit('roomUpdate', publicRoomState(room));
+    }
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, ()=>{
+  console.log(`Peanuts server listening on http://localhost:${PORT}`);
+});
+"""
+
+# --------------- public/index.html ---------------
+index_html = r"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Peanuts Poker</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <div class="card">
+      <h1>Peanuts Poker</h1>
+      <div id="intro">
+        <p>Enter a room code to join (3–8 letters/numbers). Share the same code with friends (max 6 per room).</p>
+        <label>Room Code</label>
+        <input id="room" placeholder="e.g., PEANUTS">
+        <label>Your Name</label>
+        <input id="name" placeholder="e.g., Daniel">
+        <button id="joinBtn">Join</button>
+        <div class="muted">URL for this game: <span class="mono" id="urlSpan"></span></div>
+      </div>
+
+      <div id="lobby" class="hidden">
+        <div class="row space">
+          <div><strong>Room:</strong> <span id="roomLabel"></span></div>
+          <div><strong>You:</strong> <span id="youLabel"></span></div>
+        </div>
+        <div id="players"></div>
+
+        <div class="row">
+          <label>Ante:</label>
+          <input id="anteInput" type="number" min="0" step="1">
+          <button id="setAnte" class="secondary">Set Ante</button>
+        </div>
+
+        <div class="row">
+          <button id="startBtn">Start Hand</button>
+        </div>
+        <div class="muted">Host can set ante & start hands.</div>
+      </div>
+
+      <div id="selecting" class="hidden">
+        <h2>Select Your Cards</h2>
+        <div class="board" id="yourHand"></div>
+        <div class="row">
+          <div>
+            <h3>Hold’em (pick 2)</h3>
+            <div id="pickHoldem" class="pickBox"></div>
+          </div>
+          <div>
+            <h3>PLO (pick 4)</h3>
+            <div id="pickPLO" class="pickBox"></div>
+          </div>
+        </div>
+        <div class="row">
+          <button id="lockBtn">Lock Selections</button>
+        </div>
+        <div class="muted">Everyone must lock selections to deal the board.</div>
+        <div id="status"></div>
+      </div>
+
+      <div id="revealed" class="hidden">
+        <h2>Board</h2>
+        <div class="board" id="board"></div>
+        <div id="status2"></div>
+      </div>
+
+      <div id="results" class="hidden">
+        <h2>Results</h2>
+        <div class="board" id="finalBoard"></div>
+        <div id="winners"></div>
+        <div id="picks"></div>
+        <div class="row">
+          <button id="nextBtn">Next Hand</button>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/client.js"></script>
+</body>
+</html>
+"""
+
+# --------------- public/styles.css ---------------
+styles_css = r"""* { box-sizing: border-box; }
+body {
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  margin: 0;
+  background: #0b1a2a;
+  color: #eee;
+}
+#app { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
+.card {
+  background: #13273d;
+  border: 1px solid #1f3a5c;
+  border-radius: 12px;
+  padding: 20px;
+  max-width: 900px;
+  width: 100%;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+}
+h1,h2,h3 { margin: 10px 0 10px; }
+.muted { color: #9ab; font-size: 0.9rem; margin-top: 8px; }
+.hidden { display: none; }
+.row { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+.space { justify-content: space-between; }
+label { display: inline-block; min-width: 90px; }
+input, button {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #294d74;
+  background: #0f2133;
+  color: #eee;
+}
+button { cursor: pointer; }
+button.secondary { background: #142a44; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+.board, .pickBox { display: flex; gap: 8px; flex-wrap: wrap; }
+.cardchip {
+  width: 56px; height: 76px; border-radius: 8px; display: flex; align-items: center; justify-content: center;
+  font-weight: 700; background: #0a1522; border: 1px solid #2b4f77;
+}
+.cardchip.selected { outline: 3px solid #4da3ff; }
+.namechip { background: #0a1522; padding: 6px 10px; border-radius: 999px; border: 1px solid #2b4f77; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.playerRow { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px dashed #244361; }
+.badge { padding: 3px 8px; border-radius: 999px; border: 1px solid #2b4f77; font-size: 0.85rem; }
+.positive { color: #9fef9f; }
+.negative { color: #ff9f9f; }
+"""
+
+# --------------- public/client.js ---------------
+client_js = r"""// client.js
+const socket = io();
+
+const el = (id)=>document.getElementById(id);
+const intro = el('intro');
+const lobby = el('lobby');
+const selecting = el('selecting');
+const revealed = el('revealed');
+const results = el('results');
+
+const urlSpan = el('urlSpan');
+urlSpan.textContent = window.location.origin;
+
+const state = {
+  room: null,
+  you: null,
+  isHost: false,
+  yourCards: [],
+  pickH: new Set(),
+  pickP: new Set(),
+  lastResults: null
+};
+
+function show(view){
+  for (const v of [intro,lobby,selecting,revealed,results]) v.classList.add('hidden');
+  view.classList.remove('hidden');
+}
+
+function renderPlayers(players){
+  const c = el('players');
+  c.innerHTML = '';
+  players.forEach(p=>{
+    const div = document.createElement('div');
+    div.className = 'playerRow';
+    const bal = Number(p.balance||0);
+    const balStr = (bal>=0?'+':'') + bal.toFixed(2);
+    div.innerHTML = `<div><span class="namechip">${escapeHtml(p.name)}</span> ${p.isHost?'<span class="badge">Host</span>':''} ${p.locked?'<span class="badge">Locked</span>':''}</div>
+    <div class="${bal>=0?'positive':'negative'} mono">${balStr}</div>`;
+    c.appendChild(div);
+  });
+}
+
+function cardChip(card){
+  const div = document.createElement('div');
+  div.className = 'cardchip';
+  div.textContent = card.toUpperCase();
+  return div;
+}
+
+function renderHand(cards){
+  const cont = el('yourHand');
+  cont.innerHTML = '';
+  cards.forEach(card=>{
+    const chip = cardChip(card);
+    chip.addEventListener('click', ()=>{
+      // toggle selections with constraints
+      toggleSelection(card);
+    });
+    if (state.pickH.has(card) || state.pickP.has(card)) chip.classList.add('selected');
+    cont.appendChild(chip);
+  });
+}
+
+function renderPickBoxes(){
+  const h = el('pickHoldem'); h.innerHTML='';
+  const p = el('pickPLO'); p.innerHTML='';
+  Array.from(state.pickH).forEach(card=> h.appendChild(cardChip(card)));
+  Array.from(state.pickP).forEach(card=> p.appendChild(cardChip(card)));
+}
+
+function toggleSelection(card){
+  const inH = state.pickH.has(card);
+  const inP = state.pickP.has(card);
+  if (!inH && !inP){
+    // decide where to place based on space left (prefer Hold'em first)
+    if (state.pickH.size < 2){
+      state.pickH.add(card);
+    } else if (state.pickP.size < 4){
+      state.pickP.add(card);
+    } else {
+      // full; do nothing
+      return;
+    }
+  } else if (inH){
+    state.pickH.delete(card);
+  } else if (inP){
+    state.pickP.delete(card);
+  }
+  renderHand(state.yourCards);
+  renderPickBoxes();
+}
+
+function escapeHtml(str){
+  return (str||'').replace(/[&<>"']/g, m=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;', "'":'&#39;' }[m]));
+}
+
+// Join
+el('joinBtn').addEventListener('click', ()=>{
+  const room = (el('room').value||'').trim().toUpperCase();
+  const name = (el('name').value||'').trim();
+  if (!room){ alert('Enter room code.'); return; }
+  socket.emit('joinRoom', {roomCode: room, name}, (res)=>{
+    if (!res.ok){ alert(res.error||'Join failed'); return; }
+    state.room = room;
+    state.you = res.name;
+    state.isHost = !!res.isHost;
+    el('roomLabel').textContent = room;
+    el('youLabel').textContent = `${state.you}${state.isHost?' (Host)':''}`;
+    show(lobby);
+  });
+});
+
+// Set ante
+el('setAnte').addEventListener('click', ()=>{
+  if (!state.isHost) return;
+  const ante = Number(el('anteInput').value||0);
+  socket.emit('setAnte', ante);
+});
+
+// Start hand
+el('startBtn').addEventListener('click', ()=>{
+  if (!state.isHost) return;
+  socket.emit('startHand');
+});
+
+// Lock selections
+el('lockBtn').addEventListener('click', ()=>{
+  if (state.pickH.size!==2 || state.pickP.size!==4){
+    alert('Select exactly 2 for Hold’em and 4 for PLO. Click a selected card to unselect.');
+    return;
+  }
+  socket.emit('makeSelections', {holdemTwo: Array.from(state.pickH), ploFour: Array.from(state.pickP)}, (res)=>{
+    if (!res.ok) alert(res.error||'Failed to lock');
+    else el('status').textContent = 'Selections locked. Waiting for others...';
+  });
+});
+
+// Next hand
+el('nextBtn').addEventListener('click', ()=>{
+  if (!state.isHost) return;
+  socket.emit('nextHand');
+});
+
+// Socket events
+socket.on('roomUpdate', (data)=>{
+  // data: {stage, players, board, ante, handNumber}
+  renderPlayers(data.players);
+  el('anteInput').value = data.ante || 0;
+  if (data.stage==='lobby'){
+    show(lobby);
+  } else if (data.stage==='selecting'){
+    show(selecting);
+  } else if (data.stage==='revealed'){
+    // show board but keep in "revealed" state until results event arrives
+    show(revealed);
+    renderBoard('board', data.board||[]);
+  } else if (data.stage==='results'){
+    show(results);
+  }
+});
+
+socket.on('yourCards', ({cards})=>{
+  state.yourCards = cards;
+  state.pickH = new Set();
+  state.pickP = new Set();
+  renderHand(cards);
+  renderPickBoxes();
+  el('status').textContent = '';
+  show(selecting);
+});
+
+function renderBoard(targetId, cards){
+  const cont = el(targetId);
+  cont.innerHTML = '';
+  cards.forEach(c=> cont.appendChild(cardChip(c)));
+}
+
+socket.on('results', (payload)=>{
+  state.lastResults = payload;
+  // Show board
+  renderBoard('finalBoard', payload.board||[]);
+  // Winners
+  const w = el('winners');
+  const nameOf = (sid)=>{
+    try { return payload.picks[sid]?.name || sid; } catch { return sid; }
+  };
+  const holdemNames = payload.winners.holdem.map(nameOf).join(', ');
+  const ploNames = payload.winners.plo.map(nameOf).join(', ');
+  const scoopNames = payload.scoops.map(nameOf).join(', ');
+  let html = '';
+  html += `<p><strong>Hold’em winner(s):</strong> ${escapeHtml(holdemNames||'-')}</p>`;
+  html += `<p><strong>PLO winner(s):</strong> ${escapeHtml(ploNames||'-')}</p>`;
+  if (payload.scoops.length){
+    html += `<p><strong>💥 SCOOP!</strong> ${escapeHtml(scoopNames)} won both games!</p>`;
+  }
+  w.innerHTML = html;
+
+  // Show picks
+  const picksDiv = el('picks');
+  picksDiv.innerHTML = '<h3>Picks & Hands</h3>';
+  for (const [sid, data] of Object.entries(payload.picks)){
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<div class="namechip">${escapeHtml(data.name)}</div>`;
+    const hole = document.createElement('div');
+    hole.className = 'board';
+    data.hole.forEach(c=> hole.appendChild(cardChip(c)));
+    const hsel = document.createElement('div');
+    hsel.className = 'board';
+    data.holdem.forEach(c=> hsel.appendChild(cardChip(c)));
+    const psel = document.createElement('div');
+    psel.className = 'board';
+    data.plo.forEach(c=> psel.appendChild(cardChip(c)));
+    const col = document.createElement('div');
+    col.innerHTML = '<div>Hole</div>';
+    col.appendChild(hole);
+    const col2 = document.createElement('div');
+    col2.innerHTML = '<div>Hold’em</div>';
+    col2.appendChild(hsel);
+    const col3 = document.createElement('div');
+    col3.innerHTML = '<div>PLO</div>';
+    col3.appendChild(psel);
+    const wrap = document.createElement('div');
+    wrap.className = 'row';
+    wrap.appendChild(col); wrap.appendChild(col2); wrap.appendChild(col3);
+    picksDiv.appendChild(row);
+    picksDiv.appendChild(wrap);
+  }
+
+  show(results);
+});
+
+// Fill intro URL
+document.addEventListener('DOMContentLoaded', ()=>{
+  el('urlSpan').textContent = window.location.origin;
+});
+
+function showSection(id){
+  show(el(id));
+}
+
+"""
+
+# --------------- package.json ---------------
+package_json = r"""{
   "name": "peanuts-poker",
   "version": "1.0.0",
   "description": "Multiplayer Peanuts poker (Hold'em + PLO) room-based game",
@@ -11,3 +879,22 @@
     "socket.io": "^4.7.5"
   }
 }
+"""
+
+# Write files
+with open(f"{base}/server.js","w") as f: f.write(server_js)
+with open(f"{base}/public/index.html","w") as f: f.write(index_html)
+with open(f"{base}/public/styles.css","w") as f: f.write(styles_css)
+with open(f"{base}/public/client.js","w") as f: f.write(client_js)
+with open(f"{base}/package.json","w") as f: f.write(package_json)
+
+# Zip it
+zip_path = "/mnt/data/peanuts-poker.zip"
+with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
+  for root, dirs, files in os.walk(base):
+    for file in files:
+      full = os.path.join(root, file)
+      arc = os.path.relpath(full, base)
+      z.write(full, arcname=f"peanuts/{arc}")
+
+zip_path
